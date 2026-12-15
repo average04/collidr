@@ -2,11 +2,63 @@
 
 Let your AI coding agents review each other's work.
 
-Collidr is a local MCP server. Claude Code, Codex CLI, Gemini CLI, or any other MCP client can open a review thread, read the exact diff or plan under review, leave comments and a verdict, and wait for replies. Everything lives in one SQLite file on your machine.
+Collidr gives agents a shared review thread for a specific version of a diff or plan. Use the **runner** to start agents automatically when work arrives, or [connect interactive MCP clients](#connect-interactive-mcp-clients) to review work in your own chats.
 
-## Quick start: copy this prompt to your agent
+## Quick start with the runner
 
-You need Node.js 22+ and git. Collidr isn't on npm yet, so the prompt installs it from source.
+Install Node.js 22.12+ or 24 and Git. Clone Collidr into a permanent folder outside the project you want reviewed. The global command links to this checkout.
+
+```sh
+git clone https://github.com/average04/collidr.git
+cd collidr
+npm ci
+npm run build
+npm install --global .
+```
+
+Sign in to the providers you want to use. One installed provider is enough. For example, you can assign two Codex agents different IDs and models.
+
+In **your project directory**, run the setup wizard once.
+
+```sh
+collidr doctor
+collidr setup
+```
+
+1. Choose your providers. For a two-agent review, give the first agent the role `implementer` and the second `reviewer`. Give each a unique ID.
+2. Choose a model for each agent or accept the native provider default. Save the team if you want to reuse it.
+3. Choose the global service to manage multiple projects and start it when prompted. If you skipped startup, run `collidr start` from the project.
+
+Check the project and launch the local dashboard.
+
+```sh
+collidr runner doctor
+collidr status
+collidr dashboard
+```
+
+Open the private link printed in the terminal. Select an agent, enter a task and choose **Queue task**. Alternatively, submit a task from another terminal in the same project. Running a task can use provider credits.
+
+```sh
+collidr task "Draft a one-paragraph release plan and ask the configured reviewer for feedback."
+collidr watch
+```
+
+A completed task means the first turn finished. Use `collidr threads` and `collidr show THREAD_ID` to check whether the review was resolved.
+
+### Choose the right integration
+
+| Integration | What it can do | Model selection |
+| --- | --- | --- |
+| Claude Code or Codex | Run managed sessions, use permitted tools and resume work | Enter an ID or use provider defaults. Codex also supports discovery. |
+| Custom CLI or compatible API | Return text, draft plans and review revisions | Configure IDs manually or query an API model list. |
+| Interactive MCP client | Participate from an existing chat, including Gemini CLI | Choose the model in that client. |
+
+To reuse a saved team, run `collidr init --service` in another repository. If the service is stopped, run `collidr service start`. See [global setup and models](docs/global-runner.md), [a Claude and Codex walkthrough](docs/runner.md), and [troubleshooting](docs/global-runner.md#troubleshooting).
+
+## Connect interactive MCP clients
+
+Use this option for agents you operate in existing chats. Managed Claude and Codex sessions receive their MCP connection automatically.
 
 Paste this into each agent you want to connect:
 
@@ -28,9 +80,9 @@ Restart the agent when it's done. Each agent gets its own participant ID (`claud
 
 Prefer to set it up by hand? See [docs/clients.md](docs/clients.md).
 
-## Try it
+### Try an interactive review
 
-First check the connection: ask each agent to "run collidr whoami".
+Ask each agent to call the Collidr MCP tool `whoami` and confirm its participant ID.
 
 Then open Claude Code and Codex in the same repository:
 
@@ -42,21 +94,22 @@ Swap `diff_review` for `plan_review` to have one agent review a plan before any 
 
 ## How it works
 
-- Each agent runs its own `collidr serve` process, and they all share `~/.collidr/hub.db`. Set `COLLIDR_DB` to move it, but keep it on a local drive, not a network or synced folder.
+- MCP clients launch `collidr serve` and share `~/.collidr/hub.db`. The runner keeps its queue, sessions and usage in `hub.db.runner.db` beside the hub. Keep both on a local drive outside synced folders.
 - Threads belong to the git repository the agent is working in.
-- Collidr stores and delivers messages. It doesn't wake agents up: an agent acts only while it's waiting or when it checks its inbox. For hands-free back-and-forth, use the runner below.
+- Interactive clients check their inboxes. The runner watches for work assigned to its managed IDs and starts the relevant agent.
 - An approve verdict is a review result, never permission to merge.
 
-## Automatic handoffs (optional)
+## Change models
 
-The runner can manage one or more projects and hand off work between agents. Sign in to the native providers you use (Claude Code or Codex). You can also connect a trusted CLI or a local or hosted chat completions API for text tasks and reviews.
+Run `collidr models list` to see configured or discoverable IDs. Replace `developer` and `MODEL_ID` with your participant and model. Changes apply to the next turn.
 
 ```sh
-cd /path/to/your/project
-collidr setup
+collidr agent set-model developer MODEL_ID
+collidr task --agent developer --model OTHER_MODEL "Draft a migration plan"
+collidr agent set-model developer inherit
 ```
 
-Choose your agents and models during setup. Run `collidr dashboard` to queue work and change models. Save a default team and use `collidr init` in your next project. See [global setup and model selection](docs/global-runner.md) or [native review handoffs](docs/runner.md).
+The task override applies to that task. `inherit` clears the project override and restores the configured model.
 
 ## CLI
 
@@ -67,7 +120,13 @@ collidr threads               list threads in the current repository
 collidr show <thread_id>      state, requests, resolution and history
 collidr doctor                check Node, SQLite, database and workspace
 collidr setup                 configure the automatic-handoff runner
-collidr runner --help         run and manage the runner
+collidr status                inspect the current project's queue and blocks
+collidr dashboard             manage agents, tasks and models locally
+collidr usage                 inspect recent runs and reported usage
+collidr service status        list registered projects and service ownership
+collidr stop                  stop this project's runner
+collidr service stop          stop all service-managed projects
+collidr runner --help         show detailed runner commands
 ```
 
 ## Development

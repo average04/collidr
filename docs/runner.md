@@ -25,7 +25,7 @@ After registry publication, the installation command will be `npm install --glob
 
 ## Set up
 
-Install Claude Code and Codex separately and authenticate them first (`claude auth login` and `codex login`). Then:
+For this example, install Claude Code and Codex and authenticate with `claude auth login` and `codex login`. Start in the project you want reviewed.
 
 ```sh
 collidr doctor
@@ -33,7 +33,7 @@ cd /path/to/your/project
 collidr setup
 ```
 
-Setup discovers the installed providers, probes that each launches with `--version`, checks Node and an isolated SQLite database, and writes a dedicated runner configuration. The launch probes do not verify provider version compatibility or authentication; setup does not run model turns. Follow the printed commands using the exact config path throughout:
+Setup discovers the installed providers, probes that each launches with `--version`, checks Node and an isolated SQLite database, and writes a dedicated runner configuration. The launch probes do not verify provider version compatibility or authentication; setup does not run model turns. Choose Claude first and Codex second, keep the suggested participant IDs and start the runner. If you prefer a noninteractive setup with a custom path, use the following commands **instead of** the wizard.
 
 ```sh
 collidr setup --yes --workspace /path/to/your/project --config /path/to/runner.json
@@ -52,7 +52,7 @@ Automatic reviews must target the participant IDs in your runner configuration. 
 
 ## Upgrade
 
-Stop the runner, install the replacement, then restart using the same config (and stable global npm prefix):
+Before upgrading, [stop workers and back up both databases](releasing.md#upgrade-an-existing-installation). For a standalone runner configured with a custom path, keep the same global npm prefix and configuration file.
 
 ```sh
 collidr runner stop --config /path/to/runner.json
@@ -63,14 +63,14 @@ collidr runner status --config /path/to/runner.json
 
 ## Run a live test
 
-With both CLIs signed in and the runner running, check `runner status` for blocking reasons before submitting a task. Resume any paused test using the retry instructions below instead of queuing a replacement. Use the same config path throughout; the examples use `runner.json`.
+With both CLIs signed in and the runner running, check `runner status` for blocking reasons before submitting a task. Resume any paused test using the retry instructions below instead of queuing a replacement. The commands below use the default project configuration. If you chose a custom path, append `--config /path/to/runner.json` to each runner command.
 
 ```powershell
-collidr runner task --config "$HOME\.collidr\runner.json" --agent claude-managed --prompt "Read README.md and open a new plan_review proposing one documentation sentence. Ask codex-managed to review it and add codex as an observer. End your turn after opening the review. When resumed, address any feedback through a new revision, then resolve the thread after approval. Do not edit repository files, commit, push, or merge."
-collidr runner status --config "$HOME\.collidr\runner.json"
+collidr runner task --agent claude-managed --prompt "Read README.md and open a new plan_review proposing one documentation sentence. Ask codex-managed to review it. End your turn after opening the review. When resumed, address any feedback through a new revision, then resolve the thread after approval. Do not edit repository files, commit, push, or merge."
+collidr runner status
 ```
 
-You can use `--prompt-file PATH` instead of `--prompt` for a longer task. The example uses the default managed IDs and the interactive `codex` observer; adjust those names to match your clients.
+You can use `--prompt-file PATH` instead of `--prompt` for a longer task. Replace `claude-managed` and `codex-managed` with your configured IDs if you changed them.
 
 Watch the exchange from another terminal in the same checkout:
 
@@ -91,10 +91,10 @@ Once a task is submitted, the runner handles the author → reviewer → author 
 The foreground command runs until Ctrl+C. `--background` uses a hidden process and appends lifecycle messages to `runner.log` beside the hub database. The runner must remain running, and both CLIs must already be signed in. Windows login startup is opt-in through the global service. The adapters target Claude Code 2.1.301's print-mode protocol and Codex 0.163.0-alpha.11's App Server protocol; incompatible older CLIs produce a blocked task with diagnostics. To operate it:
 
 ```powershell
-collidr runner status --config "$HOME\.collidr\runner.json"
-collidr runner retry --config "$HOME\.collidr\runner.json" --agent claude-managed
-collidr runner retry --config "$HOME\.collidr\runner.json" --agent claude-managed --thread THREAD_ID
-collidr runner stop --config "$HOME\.collidr\runner.json"
+collidr runner status
+collidr runner retry --agent claude-managed
+collidr runner retry --agent claude-managed --thread THREAD_ID
+collidr runner stop
 ```
 
 `status` reports legacy agent session IDs, queued tasks, current work, and any blocking reason. Permission requests, provider errors (including usage or rate limits), timeouts, and turns that produce no Collidr progress pause that participant. A reviewer must complete its request or ask a question or raise an objection; partial comments alone do not count as a completed delivery. Inspect the reason, fix the problem, then use `retry`; retries are never automatic after an uncertain run. Stopping cancels the active provider process. Restarting preserves sessions and pending work. A crashed active delivery becomes blocked instead of being blindly repeated.

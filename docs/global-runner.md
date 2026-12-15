@@ -23,7 +23,22 @@ From another repository run `collidr init --service`. The running service picks 
 - `--save-defaults` writes a reusable agent template to `~/.collidr/team.json`. `init` copies this template at creation time. Existing projects keep their own settings. Without a template, init discovers installed native providers.
 - The default project file is `~/.collidr/runners/<workspace-hash>.json`. Subdirectories resolve to the Git root. For custom paths use `--config FILE` consistently. Setup never replaces an existing file.
 - Only register configurations you trust. A configuration can launch programs with your permissions or send review content to another machine. Keep configuration and scripts outside untrusted checkouts. No repository configuration is auto-executed. Registration records the file digest. After editing the file review it and run `collidr service add` again. A registration change restarts that worker. Wait for active work to finish first.
-- Workspace queues, sessions, settings and invocation counts are separate. The default hub database is shared. This is logical separation, not an OS sandbox. For stronger separation, use separate database files and OS accounts. Custom CLIs inherit the runner environment, including any secrets. Native provider permission settings still apply.
+- Workspace queues, sessions, settings and invocation counts are separate. The default hub database is shared. Workspace separation does not enforce OS-level access restrictions. For stronger separation, use separate database files and OS accounts. Custom CLIs inherit the runner environment, including any secrets. Native provider permission settings still apply.
+
+## Troubleshooting
+
+Start in the project root. If you supplied a custom configuration file, append `--config FILE` to project commands. The service can be running while an individual project is stopped.
+
+| Symptom | What to check |
+| --- | --- |
+| Setup reports an existing configuration | Run `collidr status` and reuse that file. Use the dashboard to change agent settings. |
+| A task stays queued | Check the lease, agent limits and task dependency in `collidr status`. Start the project with `collidr start` if there is no owner. |
+| The service runs but a project is missing | Inspect `collidr service status` and `~/.collidr/service.log`. Review the project file and run `collidr service add` from that checkout. |
+| An agent is blocked | Run `collidr runner doctor`. Check authentication, model access, permissions and any scheduled retry. After fixing the cause, use `collidr retry --agent ID` to resume the existing work. |
+| A thread exhausted its budget | Inspect `deferredThreads` in status. Use `collidr retry --agent ID --thread THREAD_ID` to grant another allowance for that thread. |
+| A model is missing from the list | Confirm the account and endpoint. Enter a known model ID manually. Use `collidr agent set-model ID inherit` to clear a saved override. |
+| The dashboard link stopped working | Run `collidr dashboard` again and open the newly printed private link. Each launch generates a fresh token. |
+| A review is invisible in `watch` | Check that the watching terminal uses the same repository and `COLLIDR_DB` as the runner. |
 
 ## Service operations
 
