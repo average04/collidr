@@ -1,4 +1,7 @@
-export type Provider = "claude" | "codex";
+export const nativeProviders = ["claude", "codex"] as const;
+export type NativeProvider = typeof nativeProviders[number];
+export const providers = [...nativeProviders, "cli", "api"] as const;
+export type Provider = typeof providers[number];
 
 export interface RunnerAgent {
   id: string;
@@ -6,6 +9,16 @@ export interface RunnerAgent {
   command: string;
   args: string[];
   model?: string;
+  role?: string;
+  models?: string[];
+  reviewers?: string[];
+  sessionScope?: "agent" | "thread" | "task";
+  endpoint?: string;
+  keyEnv?: string;
+  dailyLimit?: number;
+  dailyCostLimit?: number;
+  fallbackModel?: string;
+  prices?: Record<string, { input: number; output: number }>;
   instructions: string;
   allowedTools: string[];
   maxTurns: number;
@@ -19,6 +32,7 @@ export interface RunnerConfig {
   pollIntervalMs: number;
   turnTimeoutMs: number;
   maxTurnsPerThread: number;
+  parallelReviews?: number;
   agents: RunnerAgent[];
 }
 
@@ -40,6 +54,9 @@ export interface AgentResult {
   sessionId?: string;
   output: string;
   reason?: string;
+  retryAfterMs?: number;
+  usage?: { input: number; output: number };
+  effectiveModel?: string;
 }
 
 export interface AgentAdapter {

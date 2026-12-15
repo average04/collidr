@@ -1,7 +1,7 @@
 import { accessSync, closeSync, constants, openSync, readSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import type { Provider } from "./types.js";
+import type { NativeProvider as Provider } from "./types.js";
 
 export interface ProviderLaunch { command: string; args: string[] }
 export interface DiscoveryOptions { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; home?: string }

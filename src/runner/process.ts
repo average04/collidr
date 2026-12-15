@@ -2,7 +2,7 @@ import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "n
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { delimiter, extname, isAbsolute, join, resolve } from "node:path";
-import type { Provider } from "./types.js";
+import type { NativeProvider as Provider } from "./types.js";
 import { findProviderLaunch } from "./discovery.js";
 
 export function validateCommand(command: string): void {

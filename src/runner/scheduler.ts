@@ -1,5 +1,6 @@
 import type { Store, ThreadSummary } from "../store.js";
 import type { HubEvent } from "../types.js";
+import { textTurn } from "./text-turn.js";
 import { buildPrompt, type PromptWork } from "./prompt.js";
 import { RunnerState, type ActiveRun, type QueuedTask } from "./state.js";
 import { processMatchesIdentity } from "./process-identity.js";
@@ -15,7 +16,7 @@ interface Delivery extends PromptWork {
   deferredThread?: boolean;
 }
 
-/** Runs at most one turn per tick; lease ownership and polling belong to the supervisor. */
+/** Serialize writers. Only stateless API reviews may share a tick. */
 export class RunnerScheduler {
   readonly workspace: string;
   readonly workspaceId: string;
@@ -25,7 +26,7 @@ export class RunnerScheduler {
     private readonly config: RunnerConfig,
     private readonly store: Store,
     private readonly state: RunnerState,
-    private readonly adapters: Record<Provider, AgentAdapter>,
+    private readonly adapters: Partial<Record<Provider, AgentAdapter>>,
     private readonly options: { log?: (message: string) => void } = {},
   ) {
     this.workspace = config.workspace;
@@ -39,30 +40,39 @@ export class RunnerScheduler {
   async tick(signal?: AbortSignal): Promise<boolean> {
     if (this.busy || signal?.aborted) return false;
     this.busy = true;
+    const running: Promise<void>[] = [];
     try {
       this.state.reapExitedChildren(this.workspace);
-      const agents = this.config.agents;
+      const agents = this.config.agents.map(a => this.state.effective(this.workspace,a));
       const lastIndex = agents.findIndex((agent) => agent.id === this.state.lastAgent(this.workspace));
       for (let offset = 1; offset <= agents.length; offset++) {
         if (signal?.aborted) return false;
         const agent = agents[(lastIndex + offset) % agents.length]!;
-        if (this.state.getAgent(this.workspace, agent.id).blockedReason) continue;
+        const saved = this.state.getAgent(this.workspace, agent.id);
+        if (saved.active || this.state.limitReason(this.workspace,agent)) continue;
+        if (saved.blockedReason) {
+          if (!this.state.retryDue(this.workspace, agent.id)) continue;
+          this.state.retry(this.workspace, agent.id);
+        }
         const delivery = this.nextDelivery(agent);
         if (!delivery) continue;
+        const readOnlyReview = agent.provider === "api" && Boolean(delivery.thread?.current_round_requests.some(
+          r => r.assignee_id === agent.id && r.status === "open" && r.target_revision_id === delivery.thread?.latest_revision.id));
+        if (running.length && !readOnlyReview) continue;
         const active = this.state.beginRun(this.workspace, agent.id, {
           taskId: delivery.task?.id ?? null,
           threadId: delivery.thread?.thread.id ?? null,
           eventSeq: delivery.eventSeq,
           eventStartSeq: delivery.eventStartSeq,
-          deferredThread: delivery.deferredThread,
+          deferredThread: delivery.deferredThread, readOnlyReview,
         }, this.config.maxTurnsPerThread);
         if (!active) continue;
-        await this.invoke(agent, active, delivery, signal);
-        return true;
+        running.push(this.invoke({ ...agent, model: delivery.task?.model ?? agent.model }, active, delivery, signal));
+        if (!readOnlyReview || running.length >= (this.config.parallelReviews ?? 1)) break;
       }
-      return false;
+      return running.length > 0;
     } finally {
-      this.busy = false;
+      try { await Promise.all(running); } finally { this.busy = false; }
     }
   }
 
@@ -206,17 +216,24 @@ export class RunnerScheduler {
     const timeout = setTimeout(() => cancel(`Invocation timed out after ${this.config.turnTimeoutMs} ms.`), this.config.turnTimeoutMs);
     const beforeSeq = this.store.maxSeq();
     try {
+      this.state.recordStart(this.workspace, agent.id, active, agent.model);
+      const scope = agent.sessionScope ?? "agent";
+      const key = scope === "agent" ? "agent" : scope === "thread" ? active.threadId ?? active.taskId : active.taskId ?? active.id;
+      const sessionKey = scope === "agent" && !agent.model ? undefined : JSON.stringify([agent.provider, agent.model, scope, key]);
+      const save = (id: string) => this.state.setSession(this.workspace, agent.id, active.id, id, sessionKey);
+      const config = { ...this.config, agents: this.config.agents.map(a => this.state.effective(this.workspace,a)) };
+      const text = agent.provider === "api" || agent.provider === "cli" ? textTurn(this.store, config, agent, delivery) : undefined;
       this.options.log?.(`Starting ${agent.id} (${active.id})${active.threadId ? ` for thread ${active.threadId}` : ` for task ${active.taskId}`}.`);
       if (externalSignal?.aborted) abort();
       if (cancellation) {
         result = { status: "blocked", reason: cancellation, output: "" };
       } else {
-        adapterPromise = Promise.resolve().then(() => this.adapters[agent.provider].run({
+        adapterPromise = Promise.resolve().then(() => this.adapters[agent.provider]!.run({
           agent, workspace: this.workspace, database: this.config.database, cliPath: this.config.cliPath,
-          prompt: buildPrompt(this.config, agent, delivery),
-          sessionId: this.state.getAgent(this.workspace, agent.id).sessionId,
+          prompt: text?.prompt ?? buildPrompt(config, agent, delivery),
+          sessionId: sessionKey ? this.state.scopedSession(this.workspace, agent.id, sessionKey) : this.state.getAgent(this.workspace, agent.id).sessionId,
           signal: controller.signal,
-          onSession: (id) => this.state.setSession(this.workspace, agent.id, active.id, id),
+          onSession: save,
           onSpawn: (pid) => this.state.setChild(this.workspace, agent.id, active.id, pid),
           log: this.options.log,
         })).then((value) => { settled = true; return value; }, (error: unknown) => {
@@ -236,7 +253,10 @@ export class RunnerScheduler {
           } finally { clearTimeout(cleanupTimer); }
         }
       }
-      if (result.sessionId) this.state.setSession(this.workspace, agent.id, active.id, result.sessionId);
+      if (result.sessionId) save(result.sessionId);
+      const model = result.effectiveModel ?? agent.model;
+      this.state.recordEnd(active, model, result.usage, model ? agent.prices?.[model] : undefined);
+      if (text && !cancellation && result.status === "completed") text.deliver(result.output, model);
       const child = this.state.getAgent(this.workspace, agent.id).active;
       const liveChild = child?.childPid !== null && child?.childPid !== undefined && processMatchesIdentity(child.childPid, child.childIdentity);
       const madeProgress = this.progress(agent.id, beforeSeq, active.threadId);
@@ -245,7 +265,8 @@ export class RunnerScheduler {
       const obsolete = current && (current.thread.status !== "open" || current.latest_revision.id !== delivery.thread!.latest_revision.id ||
         delivery.events?.every(event => !this.actionable(agent, event, current, this.threadEvents(current.thread.id))));
       const assigned = delivery.thread?.current_round_requests.filter(request => request.assignee_id === agent.id && request.status === "open" && request.target_revision_id === delivery.thread!.latest_revision.id) ?? [];
-      if (!reason && !obsolete && madeProgress.threads.size === 0) reason = "No meaningful Collidr progress in the target workspace/thread; inspect and retry explicitly.";
+      const soloAnswer = delivery.task && config.agents.length === 1 && agent.role && result.output.trim();
+      if (!reason && !obsolete && !soloAnswer && !(text && delivery.task) && madeProgress.threads.size === 0) reason = "No meaningful Collidr progress in the target workspace/thread; inspect and retry explicitly.";
       if (!reason && !obsolete && assigned.length) {
         const completed = assigned.every(request => this.store.getRequest(request.id).status === "completed");
         const asked = madeProgress.events.some(event => event.message && ["question", "objection"].includes(event.message.kind) &&
@@ -254,9 +275,22 @@ export class RunnerScheduler {
         if (!completed && !asked) reason = "Assigned review request remains open: complete it with a verdict or post a meaningful question/objection; partial review notes do not deliver the request.";
       }
       if (!reason && liveChild) reason = "Provider returned while its child process is still running.";
-      if (delivery.task) for (const threadId of madeProgress.threads) this.state.addBudget(this.workspace, threadId);
+      if (delivery.task) {
+        for (const threadId of madeProgress.threads) {
+          this.state.addBudget(this.workspace, threadId);
+          // Carry the initiating conversation into the new review, but never
+          // reuse one provider session for two independent threads.
+          if (scope === "thread" && sessionKey && madeProgress.threads.size === 1 &&
+              madeProgress.events.some(e => e.type === "revision_submitted" && e.revision?.number === 1)) {
+            const saved = this.state.scopedSession(this.workspace,agent.id,sessionKey);
+            if (saved) this.state.setSession(this.workspace, agent.id, active.id, saved,
+              JSON.stringify([agent.provider,agent.model,scope,threadId]));
+          }
+        }
+      }
       this.state.finishRun(this.workspace, agent.id, active.id, {
         status: reason ? "blocked" : "completed", reason,
+        retryAfterMs: !cancellation && !madeProgress.threads.size ? result.retryAfterMs : undefined,
         output: result.output,
         keepActive: !settled && adapterPromise !== undefined || liveChild,
       });

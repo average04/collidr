@@ -78,6 +78,7 @@ function argumentsFor(context: AgentContext): string[] {
     `mcp_servers.collidr.env.COLLIDR_WORKSPACE=${JSON.stringify(context.workspace)}`,
     `mcp_servers.collidr.env.COLLIDR_DB=${JSON.stringify(context.database)}`,
     'mcp_servers.collidr.env.COLLIDR_CLIENT="codex-runner"',
+    ...(context.agent.model ? ["mcp_servers.collidr.env.COLLIDR_MODEL=" + JSON.stringify(context.agent.model)] : []),
     "mcp_servers.collidr.required=true",
   ];
   // Expand only today's known Collidr tools; a wildcard must not approve future
@@ -134,6 +135,7 @@ export class CodexAdapter implements AgentAdapter {
         let blockedReason: string | undefined;
         let interrupted = false;
         let outputLength = 0;
+        let usage: AgentResult["usage"];
         let outputItems = 0;
         const messagesByTurn = new Map<string, Map<string, string>>();
         const earlyCompletions = new Map<string, ObjectValue>();
@@ -144,7 +146,7 @@ export class CodexAdapter implements AgentAdapter {
           clearTimeout(interruptTimer);
           if (blockedReason) { status = "blocked"; reason = blockedReason; }
           const diagnostics = stderr.trim();
-          resolve({ status, sessionId, output: [...(messagesByTurn.get(turnId ?? "")?.values() ?? [])].join("\n"),
+          resolve({ status, sessionId, ...(usage ? { usage } : {}), output: [...(messagesByTurn.get(turnId ?? "")?.values() ?? [])].join("\n"),
             ...(reason ? { reason: `${reason}${diagnostics ? `: ${diagnostics}` : ""}` } : {}) });
         };
         const fail = (error: unknown) => finish("failed", message(error));
@@ -262,6 +264,12 @@ export class CodexAdapter implements AgentAdapter {
             throw new Error(typeof error.message === "string" ? error.message : "Codex provider error");
           }
           if (params.threadId !== sessionId || phase !== "turn") return;
+          if (frame.method === "thread/tokenUsage/updated" && params.turnId === turnId) {
+            const last = (params.tokenUsage as { last?: Record<string, unknown> } | undefined)?.last;
+            if (typeof last?.inputTokens === "number" && typeof last.outputTokens === "number") {
+              usage = { input: last.inputTokens, output: last.outputTokens };
+            }
+          }
           if (frame.method === "turn/started") {
             if (!turnAcknowledged) turnId = identifier(object(params.turn).id, "turn ID");
             if (blockedReason) interrupt();

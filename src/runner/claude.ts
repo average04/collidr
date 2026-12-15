@@ -58,6 +58,7 @@ export class ClaudeAdapter implements AgentAdapter {
       let stderr = "";
       let output = "";
       let sessionId = context.sessionId ?? undefined;
+      let usage: AgentResult["usage"];
       let initialized = false;
       let successfulResult = false;
       let outcome: { status: "blocked" | "failed"; reason: string } | undefined;
@@ -69,7 +70,7 @@ export class ClaudeAdapter implements AgentAdapter {
         settled = true;
         context.signal.removeEventListener("abort", abort);
         const reason = outcome ? `${outcome.reason.slice(0, MAX_DIAGNOSTIC_CHARS)}${stderr.trim() ? `\nClaude stderr: ${stderr.trim()}` : ""}` : undefined;
-        resolve({ status: outcome?.status ?? "completed", sessionId, output, ...(reason ? { reason } : {}) });
+        resolve({ status: outcome?.status ?? "completed", sessionId, output, ...(usage ? { usage } : {}), ...(reason ? { reason } : {}) });
       };
       const stop = (status: "blocked" | "failed", reason: string) => {
         if (settled || outcome) return;
@@ -117,6 +118,10 @@ export class ClaudeAdapter implements AgentAdapter {
             stop("blocked", "Claude requires a user response or permission approval");
           } else if (event.type === "result") {
             if (!acceptSession(event.session_id)) return;
+            const tokens = event.usage as { input_tokens?: number; output_tokens?: number } | undefined;
+            if (typeof tokens?.input_tokens === "number" && typeof tokens.output_tokens === "number") {
+              usage = { input: tokens.input_tokens, output: tokens.output_tokens };
+            }
             if (typeof event.result === "string") output = event.result.slice(0, MAX_OUTPUT_CHARS);
             if (Array.isArray(event.permission_denials) && event.permission_denials.length) {
               stop("blocked", "Claude reported denied tool permissions");

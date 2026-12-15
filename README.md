@@ -49,14 +49,14 @@ Swap `diff_review` for `plan_review` to have one agent review a plan before any 
 
 ## Automatic handoffs (optional)
 
-The runner drives dedicated background Claude and Codex sessions, so a review goes author → reviewer → author without you nudging either side. It needs Claude Code and Codex installed and signed in (`claude auth login`, `codex login`).
+The runner can manage one or more projects and hand off work between agents. Sign in to the native providers you use (Claude Code or Codex). You can also connect a trusted CLI or a local or hosted chat completions API for text tasks and reviews.
 
 ```sh
 cd /path/to/your/project
 collidr setup
 ```
 
-Then follow the commands it prints. [docs/runner.md](docs/runner.md) covers the rest: live tests, recovery, permissions and configuration.
+Choose your agents and models during setup. Run `collidr dashboard` to queue work and change models. Save a default team and use `collidr init` in your next project. See [global setup and model selection](docs/global-runner.md) or [native review handoffs](docs/runner.md).
 
 ## CLI
 

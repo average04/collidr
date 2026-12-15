@@ -1,15 +1,15 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readFileSync } from "node:fs";
+import { existsSync, closeSync, openSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { openDatabase } from "../db.js";
 import { Store } from "../store.js";
-import { ClaudeAdapter } from "./claude.js";
-import { CodexAdapter } from "./codex.js";
-import { createConfig, loadConfig, runnerLogPath, writeConfig } from "./config.js";
+import { adapters, listModels } from "./providers.js";
+import type { Gate } from "./service.js";
+import { defaultConfigPath, modelSchema, createConfig, loadConfig, runnerLogPath, writeConfig } from "./config.js";
 import { terminateChild } from "./process.js";
 import { RunnerScheduler } from "./scheduler.js";
 import { RunnerState } from "./state.js";
@@ -26,7 +26,11 @@ const HELP = `collidr runner — automatic handoffs using dedicated background s
   runner retry --config FILE --agent ID [--thread ID]
   runner stop --config FILE
 
-Start once, then submit a task to claude-managed. Reviews go to codex-managed.
+  runner models list [--provider NAME]
+  runner reset --agent ID
+  runner usage | logs | doctor | dashboard
+
+Omit --config to use the current project. Tasks accept --model ID and --after TASK_ID.
 The runner pauses on permissions, failures, or lack of Collidr progress.
 Status includes the reason; retry explicitly resumes the pending delivery.
 Thread budget pauses are listed separately and do not stop other threads.
@@ -34,10 +38,10 @@ Retry with --thread grants one more configured invocation allowance for that thr
 Your interactive Claude and Codex chats remain separate.
 `;
 
-const executableCli = () => fileURLToPath(new URL("../cli.js", import.meta.url));
+export const executableCli = () => fileURLToPath(new URL("../cli.js", import.meta.url));
 const log = (message: string) => process.stdout.write(`${new Date().toISOString()} ${message}\n`);
 
-async function foreground(config: RunnerConfig): Promise<void> {
+export async function foreground(config: RunnerConfig, parent?: AbortSignal, gate?: Gate): Promise<void> {
   const state = new RunnerState(config.database);
   const owner = randomUUID();
   let store: Store | undefined;
@@ -46,12 +50,13 @@ async function foreground(config: RunnerConfig): Promise<void> {
   let loopError: Error | undefined;
   const abort = new AbortController();
   const stop = () => abort.abort(new Error("Runner stopped"));
-  process.on("SIGINT", stop); process.on("SIGTERM", stop);
+  if (parent) parent.addEventListener("abort", stop, { once: true });
+  else { process.on("SIGINT", stop); process.on("SIGTERM", stop); }
   try {
     acquired = state.acquire(config.workspace, owner, process.pid);
     if (!acquired) throw new Error("A runner or an unfinished child still owns this workspace. Use runner status / stop.");
     store = new Store(openDatabase(config.database));
-    const scheduler = new RunnerScheduler(config, store, state, { claude: new ClaudeAdapter(), codex: new CodexAdapter() }, { log });
+    const scheduler = new RunnerScheduler(config, store, state, adapters, { log });
     heartbeat = setInterval(() => {
       try {
         if (state.shouldStop(config.workspace, owner)) stop();
@@ -61,9 +66,10 @@ async function foreground(config: RunnerConfig): Promise<void> {
       }
     }, Math.min(1000, config.pollIntervalMs));
     log(`Runner ready for ${config.workspace}; agents: ${config.agents.map(a => a.id).join(", ")}`);
-    process.send?.({ type: "runner-ready", pid: process.pid });
+    if (!parent) process.send?.({ type: "runner-ready", pid: process.pid });
     while (!abort.signal.aborted) {
-      await scheduler.tick(abort.signal);
+      if (gate) await gate.run(() => scheduler.tick(abort.signal));
+      else await scheduler.tick(abort.signal);
       if (!abort.signal.aborted) await sleep(config.pollIntervalMs, undefined, { signal: abort.signal }).catch(error => {
         if (!abort.signal.aborted) throw error;
       });
@@ -77,12 +83,11 @@ async function foreground(config: RunnerConfig): Promise<void> {
   }
 }
 
-async function background(configFile: string, config: RunnerConfig): Promise<void> {
+export async function background(args: string[], cwd: string, logFile: string): Promise<void> {
   // IPC confirms the child has acquired its lease and initialized, not just spawned.
-  const logFile = runnerLogPath(config);
   const fd = openSync(logFile, "a", 0o600);
-  const child = spawn(process.execPath, [executableCli(), "runner", "start", "--config", resolve(configFile)], {
-    cwd: config.workspace, windowsHide: true, shell: false, detached: true, stdio: ["ignore", fd, fd, "ipc"],
+  const child = spawn(process.execPath, [executableCli(), ...args], {
+    cwd, windowsHide: true, shell: false, detached: true, stdio: ["ignore", fd, fd, "ipc"],
   });
   closeSync(fd);
   let timer: NodeJS.Timeout | undefined;
@@ -112,12 +117,14 @@ export async function runnerMain(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     config: { type: "string" }, workspace: { type: "string" }, database: { type: "string" },
     agent: { type: "string" }, thread: { type: "string" }, prompt: { type: "string" }, "prompt-file": { type: "string" },
+    model: { type: "string" }, after: { type: "string" }, provider: { type: "string" },
     background: { type: "boolean" }, help: { type: "boolean", short: "h" },
   } });
   if (values.help) { process.stdout.write(HELP); return 0; }
+  if (command === "task" && positionals.length === 1 && !values.prompt) values.prompt = positionals.shift();
+  if (command === "models" && positionals[0] === "list") positionals.shift();
   if (positionals.length) throw new Error(`Unexpected arguments: ${positionals.join(" ")}`);
-  if (!values.config) throw new Error("--config FILE is required");
-  const file = resolve(values.config);
+  const file = resolve(values.config ?? defaultConfigPath(values.workspace ?? process.cwd()));
   if (command === "init") {
     const config = createConfig(resolve(values.workspace ?? process.cwd()), executableCli(), values.database);
     writeConfig(file, config);
@@ -128,21 +135,89 @@ export async function runnerMain(argv: string[]): Promise<number> {
   // Creates the sidecar directory as well, before a background log is opened.
   const state = new RunnerState(config.database);
   try {
+    if (command !== "start") config.agents = config.agents.map(a => state.effective(config.workspace, a));
     switch (command) {
+      case "doctor": {
+        const results = [];
+        for (const agent of config.agents) {
+          const report: Record<string, unknown> = { id: agent.id, model: agent.model ?? "provider default",
+            provider: agent.provider, authentication: "unverified", protocol: "unverified" };
+          if (agent.provider === "api") {
+            try {
+              const ids = await listModels({ ...agent, models: [], model: undefined });
+              report.available = ids.includes(agent.model!);
+              report.discovery = "connected";
+            } catch (error) { report.error = String(error); }
+          } else if (agent.provider === "cli") {
+            report.installed = existsSync(agent.command);
+          } else {
+            const probe = (args: string[]) => spawnSync(agent.command,[...agent.args,...args],{
+              windowsHide:true, timeout:10000, encoding:"utf8", stdio:["ignore","pipe","pipe"] });
+            const version = probe(["--version"]);
+            report.version = version.status === 0 ? version.stdout.trim() : "unavailable";
+            if (agent.provider === "codex") {
+              try {
+                const ids = await listModels({...agent, model:undefined,models:[]},config.workspace);
+                report.protocol = "model/list connected";
+                if (agent.model) report.available = ids.includes(agent.model);
+              } catch (error) { report.error=String(error); }
+            }
+            const auth = probe(agent.provider === "claude" ? ["auth","status"] : ["login","status"]);
+            if (auth.status === 0) report.authentication = "status command succeeded";
+            else report.authentication = "check login";
+          }
+          results.push(report);
+        }
+        const hub = openDatabase(config.database);
+        try {
+          const { probeMcp } = await import("./diagnostics.js");
+          const mcp = await probeMcp(config);
+          console.log(JSON.stringify({workspace:config.workspace, mcp, sqlite:hub.pragma("quick_check",{ simple:true }),
+            lease:state.status(config.workspace).lease, providers:results}, null,2));
+        } finally { hub.close(); }
+        return 0;
+      }
+      case "dashboard": {
+        const { dashboard } = await import("./dashboard.js");
+        await dashboard(file);
+        return 0;
+      }
+      case "set-model": {
+        const agent = config.agents.find(a => a.id === values.agent);
+        if (!agent || !values.model) throw new Error("Specify --agent ID --model MODEL");
+        state.configure(config.workspace, agent, { model: values.model === "inherit" ? undefined : modelSchema.parse(values.model) });
+        return 0;
+      }
       case "start":
         state.close();
-        if (values.background) await background(file, config); else await foreground(config);
+        if (values.background && await (await import("./service.js")).managedStart(file)) return 0;
+        if (values.background) await background(["runner", "start", "--config", file], config.workspace, runnerLogPath(config)); else await foreground(config);
         return 0;
+      case "models":
+        for (const agent of config.agents.filter(a => !values.provider || values.provider === a.provider)) {
+          console.log(agent.id, agent.provider, "selected:", agent.model ?? "provider default", "available:", await listModels(agent,config.workspace));
+        }
+        return 0;
+      case "reset":
+        if (!values.agent) throw new Error("--agent required");
+        state.reset(config.workspace, values.agent);
+        return 0;
+      case "usage": console.log(JSON.stringify(state.usage(config.workspace), null, 2)); return 0;
+      case "logs": {
+        const path = runnerLogPath(config);
+        console.log(existsSync(path) ? readFileSync(path,"utf8").split("\n").slice(-101).join("\n") : "No standalone log. For the global service see ~/.collidr/service.log");
+        return 0;
+      }
       case "status":
-        process.stdout.write(JSON.stringify(state.status(config.workspace), null, 2) + "\n");
+        process.stdout.write(JSON.stringify({ ...state.status(config.workspace), scheduled:state.scheduled(config.workspace), configured: config.agents.map(a => ({id:a.id,role:a.role,provider:a.provider,model:a.model,limitReason:state.limitReason(config.workspace,a)})) }, null, 2) + "\n");
         return 0;
       case "task": {
-        const agent = config.agents.find(a => a.id === values.agent);
+        const agent = values.agent ? config.agents.find(a => a.id === values.agent) : config.agents.find(a => a.role === "implementer") ?? config.agents[0];
         if (!agent) throw new Error(`--agent must name one of: ${config.agents.map(a => a.id).join(", ")}`);
         if (Boolean(values.prompt) === Boolean(values["prompt-file"])) throw new Error("Supply exactly one of --prompt TEXT or --prompt-file FILE");
         const prompt = values.prompt ?? readFileSync(resolve(values["prompt-file"]!), "utf8");
         if (!prompt.trim() || Buffer.byteLength(prompt, "utf8") > 65536) throw new Error("Task prompt must contain 1–65536 bytes");
-        const id = state.enqueue(config.workspace, agent.id, prompt);
+        const id = state.enqueue(config.workspace, agent.id, prompt, modelSchema.optional().parse(values.model), values.after);
         process.stdout.write(`Queued task ${id} for ${agent.id}\n`);
         return 0;
       }
