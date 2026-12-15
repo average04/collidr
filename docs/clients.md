@@ -1,6 +1,8 @@
 # Connecting agents manually
 
-This is what the quick-start prompt in the [README](../README.md) asks your agent to do. Configure only the clients you use; it does not require `collidr setup` or the runner.
+Use this guide for [interactive MCP clients](../README.md#connect-interactive-mcp-clients). You can skip manual setup for managed Claude and Codex sessions. The [global runner](global-runner.md) supplies their MCP connection.
+
+To review work alongside a managed team, use the same repository and hub database. Run `collidr status` to find the managed IDs. For example, if your chat is `codex` and the runner's reviewer is `review`, assign the request to `review` for automatic handling. A request addressed to `codex` stays in your interactive inbox. Select the interactive model in your client. Dashboard model changes apply only to managed agents.
 
 Give every client its **own stable participant ID** with `COLLIDR_PARTICIPANT`. Two conversations that need separate inboxes must use different IDs.
 

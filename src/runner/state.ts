@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { ulid } from "ulid";
 import { captureProcessIdentity, processAlive, processMatchesIdentity } from "./process-identity.js";
-import type { Provider } from "./types.js";
+import type { Provider, RunnerAgent } from "./types.js";
 export { processAlive } from "./process-identity.js";
 
 export interface RunWork {
@@ -12,6 +12,7 @@ export interface RunWork {
   eventSeq: number | null;
   eventStartSeq?: number;
   deferredThread?: boolean;
+  readOnlyReview?: boolean;
 }
 
 export interface ActiveRun extends RunWork {
@@ -35,6 +36,8 @@ export interface QueuedTask {
   id: string;
   agentId: string;
   prompt: string;
+  model?: string | null;
+  dependsOn?: string | null;
   status: "queued" | "running" | "blocked" | "completed";
   createdAt: number;
 }
@@ -105,8 +108,10 @@ export class RunnerState {
       this.db.pragma("busy_timeout = 5000");
       this.db.transaction(() => {
         const version = this.db.pragma("user_version", { simple: true }) as number;
-        if (version > 3) throw new Error(`Runner state schema version ${version} is newer than supported version 3.`);
-        if (version === 3) return;
+        if (version > 4) throw new Error(`Runner state schema version ${version} is newer than supported version 4.`);
+        if (version === 4) return;
+        this.db.exec(`CREATE TABLE IF NOT EXISTS runner_preferences(workspace TEXT, agent TEXT, provider TEXT, settings TEXT,
+          PRIMARY KEY(workspace,agent,provider))`);
         if (version === 0) this.db.exec(`
       CREATE TABLE IF NOT EXISTS runner_leases (
         workspace TEXT PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL,
@@ -148,8 +153,18 @@ export class RunnerState {
               .run(row.workspace, row.agent_id);
           }
         }
-        this.db.exec("ALTER TABLE runner_leases ADD COLUMN process_identity TEXT");
-        this.db.pragma("user_version = 3");
+        if (version < 3) this.db.exec("ALTER TABLE runner_leases ADD COLUMN process_identity TEXT");
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS runner_options(task TEXT PRIMARY KEY, model TEXT, dependency TEXT);
+          CREATE TABLE IF NOT EXISTS runner_sessions(workspace TEXT, agent TEXT, scope TEXT, session TEXT,
+            PRIMARY KEY(workspace, agent, scope));
+          CREATE TABLE IF NOT EXISTS runner_usage(id TEXT PRIMARY KEY, workspace TEXT, agent TEXT, model TEXT,
+            started INTEGER, duration INTEGER, input INTEGER, output INTEGER, cost REAL);
+          CREATE INDEX IF NOT EXISTS runner_usage_day ON runner_usage(workspace, agent, started);
+          CREATE TABLE IF NOT EXISTS runner_retries(workspace TEXT, agent TEXT, attempts INTEGER, due INTEGER,
+            PRIMARY KEY(workspace, agent));
+        `);
+        this.db.pragma("user_version = 4");
       }).exclusive();
       this.db.pragma("journal_mode = WAL");
       this.db.pragma("synchronous = FULL");
@@ -219,8 +234,8 @@ export class RunnerState {
       workspace,
       lease: this.lease(workspace),
       agents: this.agents(workspace),
-      tasks: this.db.prepare(`SELECT id, agent_id AS agentId, prompt, status, created_at AS createdAt
-        FROM runner_tasks WHERE workspace = ? ORDER BY rowid`).all(workspace) as QueuedTask[],
+      tasks: this.db.prepare(`SELECT id, agent_id AS agentId, prompt, status, created_at AS createdAt, model, dependency AS dependsOn
+        FROM runner_tasks LEFT JOIN runner_options ON task=id WHERE workspace = ? ORDER BY runner_tasks.rowid`).all(workspace) as QueuedTask[],
       budgets: this.db.prepare("SELECT thread_id AS threadId, invocations, additional_invocations AS additionalInvocations FROM runner_budgets WHERE workspace = ? ORDER BY thread_id")
         .all(workspace) as RunnerStatus["budgets"],
       deferredThreads: this.deferredThreads(workspace),
@@ -245,20 +260,101 @@ export class RunnerState {
     return hydrate(this.db.prepare("SELECT * FROM runner_agents WHERE workspace = ? AND agent_id = ?").get(workspace, agentId) as AgentRow);
   }
 
-  enqueue(workspace: string, agentId: string, prompt: string): string {
+  enqueue(workspace: string, agentId: string, prompt: string, model?: string, dependsOn?: string): string {
     if (!prompt.trim()) throw new Error("Task prompt must not be empty.");
     return this.db.transaction(() => {
       this.ensureAgent(workspace, agentId);
       const id = ulid();
       this.db.prepare("INSERT INTO runner_tasks (id, workspace, agent_id, prompt, status, created_at) VALUES (?, ?, ?, ?, 'queued', ?)")
         .run(id, workspace, agentId, prompt, Date.now());
+      if (dependsOn && !this.db.prepare("SELECT 1 FROM runner_tasks WHERE workspace=? AND id=?").get(workspace, dependsOn)) {
+        throw new Error("Unknown task dependency");
+      }
+      this.db.prepare("INSERT INTO runner_options VALUES(?,?,?)").run(id, model ?? null, dependsOn ?? null);
       return id;
     }).immediate();
   }
 
+  configure(workspace: string, agent: RunnerAgent, patch: Partial<Pick<RunnerAgent, "model" | "role" | "sessionScope" | "dailyLimit">>) {
+    this.db.prepare(`INSERT INTO runner_preferences VALUES(?,?,?,?)
+      ON CONFLICT(workspace,agent,provider) DO UPDATE SET settings=json_patch(settings,excluded.settings)`)
+      .run(workspace,agent.id,agent.provider,JSON.stringify(patch, (_key,value) => value ?? null));
+  }
+
+  effective(workspace: string, agent: RunnerAgent): RunnerAgent {
+    const row = this.db.prepare("SELECT settings FROM runner_preferences WHERE workspace=? AND agent=? AND provider=?")
+      .get(workspace,agent.id,agent.provider) as { settings: string } | undefined;
+    if (!row) return agent;
+    const { model, role, dailyLimit, sessionScope } = JSON.parse(row.settings);
+    return { ...agent, model: model ?? agent.model, role: role ?? agent.role,
+      dailyLimit: dailyLimit ?? agent.dailyLimit, sessionScope: sessionScope ?? agent.sessionScope };
+  }
+
+  usage(workspace: string) {
+    return this.db.prepare("SELECT * FROM runner_usage WHERE workspace=? ORDER BY started DESC LIMIT 100").all(workspace);
+  }
+
+  today(workspace: string, agent: string) {
+    return (this.db.prepare("SELECT count(*) AS n FROM runner_usage WHERE workspace=? AND agent=? AND started>=?")
+      .get(workspace, agent, Math.floor(Date.now()/86400000)*86400000) as { n: number }).n;
+  }
+
+  spentToday(workspace: string, agent: string) {
+    const row = this.db.prepare(`SELECT sum(cost) AS total, count(*) - count(cost) AS unknown FROM runner_usage
+      WHERE workspace=? AND agent=? AND started>=?`).get(workspace, agent, Math.floor(Date.now()/86400000)*86400000) as
+      {total: number | null; unknown: number};
+    return row.unknown ? null : row.total ?? 0;
+  }
+
+  limitReason(workspace: string, agent: RunnerAgent) {
+    if (agent.dailyLimit && this.today(workspace, agent.id) >= agent.dailyLimit) return "Daily invocation limit";
+    if (agent.dailyCostLimit) {
+      const spent = this.spentToday(workspace,agent.id);
+      if (spent === null) return "Estimated cost unavailable";
+      if (spent >= agent.dailyCostLimit) return "Daily estimated cost limit";
+    }
+    return null;
+  }
+
+  recordStart(workspace: string, agent: string, run: ActiveRun, model?: string) {
+    this.db.prepare("INSERT INTO runner_usage(id,workspace,agent,started,model) VALUES(?,?,?,?,?)")
+      .run(run.id, workspace, agent, run.startedAt, model ?? null);
+  }
+
+  recordEnd(run: ActiveRun, model?: string, usage?: { input: number; output: number }, price?: { input: number; output: number }) {
+    const cost = price && usage ? (usage.input * price.input + usage.output * price.output)/1e6 : null;
+    this.db.prepare("UPDATE runner_usage SET duration=?, model=?, input=?, output=?, cost=? WHERE id=?")
+      .run(Date.now()-run.startedAt, model ?? null, usage?.input ?? null, usage?.output ?? null, cost, run.id);
+  }
+
+  scopedSession(workspace: string, agent: string, scope: string) {
+    const row = this.db.prepare("SELECT session FROM runner_sessions WHERE workspace=? AND agent=? AND scope=?")
+      .get(workspace, agent, scope) as { session: string } | undefined;
+    return row?.session ?? null;
+  }
+
+  reset(workspace: string, agent: string) {
+    this.db.transaction(() => {
+      if (this.getAgent(workspace, agent).active) throw new Error("Agent still active");
+      this.db.prepare("DELETE FROM runner_sessions WHERE workspace=? AND agent=?").run(workspace, agent);
+      this.db.prepare("UPDATE runner_agents SET session_id=NULL WHERE workspace=? AND agent_id=?").run(workspace, agent);
+    }).immediate();
+  }
+
+  scheduled(workspace: string) {
+    return this.db.prepare("SELECT agent,attempts,due FROM runner_retries WHERE workspace=?").all(workspace);
+  }
+
+  retryDue(workspace: string, agent: string) {
+    const row = this.db.prepare("SELECT due FROM runner_retries WHERE workspace=? AND agent=?").get(workspace, agent) as {due:number} | undefined;
+    return row && row.due <= Date.now();
+  }
+
   pendingTask(workspace: string, agentId: string): QueuedTask | null {
-    return this.db.prepare(`SELECT id, agent_id AS agentId, prompt, status, created_at AS createdAt
-      FROM runner_tasks WHERE workspace = ? AND agent_id = ? AND status = 'queued' ORDER BY rowid LIMIT 1`)
+    return this.db.prepare(`SELECT id, agent_id AS agentId, prompt, status, created_at AS createdAt, model, dependency AS dependsOn
+      FROM runner_tasks LEFT JOIN runner_options ON task=id WHERE workspace = ? AND agent_id = ? AND status = 'queued'
+        AND (dependency IS NULL OR EXISTS (SELECT 1 FROM runner_tasks parent WHERE parent.id=dependency AND parent.status='completed'))
+        ORDER BY runner_tasks.rowid LIMIT 1`)
       .get(workspace, agentId) as QueuedTask | undefined ?? null;
   }
 
@@ -336,7 +432,8 @@ export class RunnerState {
   beginRun(workspace: string, agentId: string, work: RunWork, maxTurns: number): ActiveRun | null {
     return this.db.transaction(() => {
       const agent = this.getAgent(workspace, agentId);
-      if (agent.blockedReason || this.agents(workspace).some((item) => item.active)) return null;
+      if (agent.blockedReason || agent.active || this.agents(workspace).some(item =>
+          item.active && !(work.readOnlyReview && item.active.readOnlyReview))) return null;
       if (this.deferIfBudgetExhausted(workspace, agentId, work, maxTurns)) return null;
       if (work.taskId) {
         const claimed = this.db.prepare("UPDATE runner_tasks SET status = 'running' WHERE id = ? AND workspace = ? AND agent_id = ? AND status = 'queued'")
@@ -353,11 +450,15 @@ export class RunnerState {
     }).immediate();
   }
 
-  setSession(workspace: string, agentId: string, runId: string, sessionId: string): void {
+  setSession(workspace: string, agentId: string, runId: string, sessionId: string, scope?: string): void {
     if (this.closed) return;
     if (!sessionId.trim()) throw new Error("Provider returned an empty session ID.");
     this.db.transaction(() => {
       if (this.getAgent(workspace, agentId).active?.id !== runId) return;
+      if (scope) {
+        this.db.prepare("INSERT OR REPLACE INTO runner_sessions VALUES(?,?,?,?)").run(workspace, agentId, scope, sessionId);
+        return;
+      }
       this.db.prepare("UPDATE runner_agents SET session_id = ? WHERE workspace = ? AND agent_id = ?").run(sessionId, workspace, agentId);
     }).immediate();
   }
@@ -375,7 +476,7 @@ export class RunnerState {
   }
 
   finishRun(workspace: string, agentId: string, runId: string, result: {
-    status: "completed" | "blocked"; output: string; reason?: string; keepActive?: boolean;
+    status: "completed" | "blocked"; output: string; reason?: string; keepActive?: boolean; retryAfterMs?: number;
   }): void {
     this.db.transaction(() => {
       const active = this.getAgent(workspace, agentId).active;
@@ -386,6 +487,13 @@ export class RunnerState {
         result.keepActive ? JSON.stringify(active) : null,
         result.status === "completed" ? active.eventSeq ?? 0 : 0, workspace, agentId,
       );
+      if (result.retryAfterMs !== undefined && !result.keepActive && result.status === "blocked") {
+        this.db.prepare(`INSERT INTO runner_retries VALUES(?,?,1,?) ON CONFLICT(workspace,agent)
+          DO UPDATE SET attempts=attempts+1,due=excluded.due + (1 << attempts)*1000`)
+          .run(workspace, agentId, Date.now()+result.retryAfterMs);
+        this.db.prepare("DELETE FROM runner_retries WHERE workspace=? AND agent=? AND attempts>3").run(workspace, agentId);
+      } else this.db.prepare("DELETE FROM runner_retries WHERE workspace=? AND agent=?").run(workspace, agentId);
+      this.db.prepare("UPDATE runner_usage SET duration=? WHERE id=? AND duration IS NULL").run(Date.now()-active.startedAt,active.id);
       if (active.taskId) this.db.prepare("UPDATE runner_tasks SET status = ? WHERE id = ?").run(result.status, active.taskId);
       if (result.status === "completed" && active.deferredThread && active.threadId && active.eventSeq !== null) {
         this.advanceDeferredThread(workspace, agentId, active.threadId, active.eventSeq);

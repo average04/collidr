@@ -21,7 +21,16 @@ Usage:
   collidr threads [--workspace <path>] [--status open|resolved|unresolved]
   collidr show <thread_id>          Thread state, revisions, requests and history
   collidr doctor                    Check Node, SQLite, database and configuration
-  collidr setup [--yes]             Configure managed Claude/Codex sessions
+  collidr setup [--yes]             Select providers, agents, roles and models
+  collidr init                      Inherit the saved team for this project
+  collidr start|stop|restart|status|logs|usage
+  collidr task "prompt" [--agent ID] [--model ID] [--after TASK_ID]
+  collidr dashboard                 Open local runner controls
+  collidr agent set-model ID MODEL
+  collidr models list [--provider NAME]
+  collidr worktree NAME             Create an isolated branch and workspace
+  collidr runner doctor             Probe configured providers and runner state
+  collidr service add|remove|start|stop|status|login|unlogin
   collidr runner --help             Manage automatic Claude/Codex handoffs
 
 Environment:
@@ -167,6 +176,33 @@ function doctor(): number {
 
 async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
+  if (command === "agent" && rest[0] === "set-model" && rest[1] && rest[2]) {
+    return (await import("./runner/cli.js")).runnerMain(["set-model","--agent",rest[1],"--model",rest[2],...rest.slice(3)]);
+  }
+  if (command === "worktree") {
+    const [name] = rest;
+    if (rest.length !== 1 || !name || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(name)) throw new Error("Use worktree NAME");
+    const { join, basename } = await import("node:path");
+    const { homedir } = await import("node:os");
+    const { execFileSync } = await import("node:child_process");
+    const root = execFileSync("git", ["rev-parse","--show-toplevel"], { encoding:"utf8" }).trim();
+    const target = join(homedir(), ".codex", "worktrees",name,basename(root));
+    const { defaultConfigPath } = await import("./setup.js");
+    const { loadConfig, writeConfig, canonicalPath } = await import("./runner/config.js");
+    const config = loadConfig(defaultConfigPath(root));
+    execFileSync("git",["worktree","add","-b","codex/"+name,target,"HEAD"],{stdio:"inherit"});
+    config.workspace = canonicalPath(target);
+    writeConfig(defaultConfigPath(target),config);
+    console.log(target);
+    return 0;
+  }
+  if (command === "init") return (await import("./setup.js")).setupMain(["--yes","--inherit",...rest]);
+  if (command === "service") return (await import("./runner/service.js")).serviceMain(rest);
+  if (command && ["start","stop","restart","status","logs","usage","task","models","dashboard","retry","reset"].includes(command)) {
+    const { runnerMain } = await import("./runner/cli.js");
+    if (command === "restart") await runnerMain(["stop", ...rest]);
+    return command === "restart" || command === "start" ? runnerMain(["start","--background",...rest]) : runnerMain(argv);
+  }
   if (command === "setup") return (await import("./setup.js")).setupMain(rest);
   if (command === "runner") return (await import("./runner/cli.js")).runnerMain(rest);
   const { values, positionals } = parseArgs({
